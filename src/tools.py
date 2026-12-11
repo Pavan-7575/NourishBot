@@ -76,14 +76,12 @@ def _call_vision_model(prompt: str, raw_bytes: bytes, mime_type: str) -> str:
             candidates.append(m)
 
     image_part = genai_types.Part.from_bytes(data=raw_bytes, mime_type=mime_type)
-    gen_config = genai_types.GenerateContentConfig(temperature=0.0)
     last_err = None
     for model_id in candidates:
         try:
             response = client.models.generate_content(
                 model=model_id,
                 contents=[prompt, image_part],
-                config=gen_config,
             )
             text = (response.text or "").strip()
             if text:
@@ -104,7 +102,6 @@ def _call_vision_model(prompt: str, raw_bytes: bytes, mime_type: str) -> str:
         b64 = base64.b64encode(raw_bytes).decode("utf-8")
         groq_resp = groq_client.chat.completions.create(
             **_groq_chat_kwargs("qwen/qwen3.8-27b", max_tokens=1024),
-            temperature=0.0,
             messages=[
                 {
                     "role": "user",
@@ -167,10 +164,8 @@ class ExtractIngredientsTool():
             return "eggs, cheddar cheese, spinach, tomatoes, garlic, olive oil, bell peppers, pasta"
 
         prompt = (
-            "Inspect this image carefully. List ONLY food ingredients that are clearly and directly visible in the image. "
-            "Do NOT guess hidden ingredients, do NOT invent items that are not visible, and do NOT list packaging or non-food objects. "
-            "If no food or ingredients are clearly visible in the image, respond with ONLY: NO_FOOD_DETECTED. "
-            "Otherwise, return ONLY a concise, comma-separated list of visible ingredient names with no extra commentary."
+            "Extract all visible food ingredients from this image. "
+            "Return ONLY a concise, comma-separated list of ingredient names with no extra commentary."
         )
         return _call_vision_model(prompt, raw_bytes, mime_type)
 
@@ -184,8 +179,6 @@ class FilterIngredientsTool:
         :param raw_ingredients: Raw ingredients as a string.
         :return: A list of cleaned and relevant ingredients.
         """
-        if not raw_ingredients or "no_food_detected" in raw_ingredients.lower():
-            return []
         cleaned = raw_ingredients.replace("\n", ",")
         ingredients = [ingredient.strip(" .-•*").lower() for ingredient in cleaned.split(',') if ingredient.strip(" .-•*")]
         return ingredients
@@ -219,35 +212,20 @@ class DietaryFilterTool:
         model_id = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
         prompt = f"""You are an AI nutritionist specialized in dietary restrictions.
-Given ONLY this exact list of ingredients: {', '.join(ingredients)},
+Given the following list of ingredients: {', '.join(ingredients)},
 and the dietary restriction: {dietary_restrictions},
 remove any ingredient that does not comply with this restriction.
-Every item you return MUST come strictly from the input list — do NOT add or invent any new ingredients.
-If no ingredients comply, return ONLY: NONE.
-Otherwise return ONLY the compliant ingredients as a comma-separated list with no additional commentary."""
+Return ONLY the compliant ingredients as a comma-separated list with no additional commentary."""
 
         response = client.chat.completions.create(
             **_groq_chat_kwargs(model_id, max_tokens=512),
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.0,
+            temperature=0.1,
         )
 
         filtered = (response.choices[0].message.content or "").strip().lower()
-        if not filtered or filtered == "none":
-            return []
-        raw_items = [item.strip(" .-•*") for item in filtered.replace("\n", ",").split(',') if item.strip(" .-•*")]
-        # Enforce strict subset of detected ingredients to prevent invented items
-        allowed = {ing.lower(): ing for ing in ingredients}
-        matched = []
-        for item in raw_items:
-            if item in allowed and allowed[item] not in matched:
-                matched.append(allowed[item])
-            else:
-                for k, orig in allowed.items():
-                    if (item in k or k in item) and orig not in matched:
-                        matched.append(orig)
-                        break
-        return matched
+        filtered_list = [item.strip(" .-•*") for item in filtered.replace("\n", ",").split(',') if item.strip(" .-•*")]
+        return filtered_list
 
 
 class NutrientAnalysisTool():
@@ -269,22 +247,26 @@ class NutrientAnalysisTool():
                 "Estimated Calories: 450 kcal | Protein: 22g | Carbohydrates: 42g | Fats: 18g."
             )
 
-        # Assistant prompt (aligned with the MD specification + strict visual grounding)
+        # Assistant prompt (aligned with the MD specification)
         assistant_prompt = """
-            You are an expert nutritionist. Carefully inspect the image before answering.
-        If NO recognizable food or beverage is visible in the image, respond with ONLY: NO_FOOD_DETECTED.
-
-        Otherwise, analyze ONLY the food items clearly visible in the image and provide a detailed nutritional assessment using the following format. Do NOT invent hidden ingredients or fabricate exact lab values when uncertain:
-        1. **Identification**: List each clearly visible food item, one per line.
-        2. **Portion Size & Calorie Estimation**: For each identified food item, give a conservative visual portion estimate and estimated calories (note if portion/oil/sauce is approximate). Use bullet points:
+            You are an expert nutritionist. Your task is to analyze the food items displayed in the image and provide a detailed nutritional assessment using the following format:
+        1. **Identification**: List each identified food item clearly, one per line.
+        2. **Portion Size & Calorie Estimation**: For each identified food item, specify the portion size and provide an estimated number of calories. Use bullet points with the following structure:
         - **[Food Item]**: [Portion Size], [Number of Calories] calories
-        3. **Total Calories**: Provide the sum of the item calories above:
+        Example:
+        *   **Salmon**: 6 ounces, 210 calories
+        *   **Asparagus**: 3 spears, 25 calories
+        3. **Total Calories**: Provide the total number of calories for all food items.
+        Example:
         Total Calories: [Number of Calories]
-        4. **Nutrient Breakdown**: Include **Protein**, **Carbohydrates**, **Fats** (consistent with Total Calories using ~4 kcal/g protein, ~4 kcal/g carbs, ~9 kcal/g fat), plus only **Vitamins** and **Minerals** that are genuinely notable in the visible ingredients (omit any unknown ones instead of writing N/A).
-        5. **Health Evaluation**: Evaluate the healthiness of the meal in one paragraph, briefly noting any visual uncertainty (e.g., hidden fats/sodium or portion size).
+        4. **Nutrient Breakdown**: Include a breakdown of key nutrients such as **Protein**, **Carbohydrates**, **Fats**, **Vitamins**, and **Minerals**. Use bullet points, and for each nutrient provide details about the contribution of each food item.
+        Example:
+        *   **Protein**: Salmon (35g), Asparagus (3g), Tomatoes (1g) = [Total Protein]
+        5. **Health Evaluation**: Evaluate the healthiness of the meal in one paragraph.
         6. **Disclaimer**: Include the following exact text as a disclaimer:
         The nutritional information and calorie estimates provided are approximate and are based on general food data.
         Actual values may vary depending on factors such as portion size, specific ingredients, preparation methods, and individual variations.
         For precise dietary advice or medical guidance, consult a qualified nutritionist or healthcare provider.
+        Format your response exactly like the template above to ensure consistency.
         """
         return _call_vision_model(assistant_prompt, raw_bytes, mime_type)

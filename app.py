@@ -15,13 +15,6 @@ def format_recipe_output(final_output):
     :return: Formatted output as a Markdown string.
     """
     output = "## 🍽 Recipe Ideas\n\n"
-    if detected := final_output.get("detected_ingredients"):
-        output += f"**Detected in Image:** {', '.join(detected)}\n\n"
-    if filtered := final_output.get("filtered_ingredients"):
-        output += f"**Compliant Ingredients Used:** {', '.join(filtered)}\n\n"
-    if notice := final_output.get("notice"):
-        output += f"> {notice}\n\n"
-
     recipes = []
 
     # Check if final_output directly contains recipes
@@ -75,16 +68,16 @@ def format_analysis_output(final_output):
     if total_cal := final_output.get('total_calories'):
         output += f"**Total Calories:** {total_cal} calories\n\n"
 
-    # Nutrient breakdown table (skip table if no nutrients were detected)
+    # Nutrient breakdown table
+    output += "**Nutrient Breakdown:**\n\n"
+    output += "| **Nutrient**       | **Amount** |\n"
+    output += "|--------------------|------------|\n"
+
     nutrients = final_output.get('nutrients', {})
-    has_macros = any(nutrients.get(m) for m in ['protein', 'carbohydrates', 'fats'])
-    if has_macros:
-        output += "**Nutrient Breakdown:**\n\n"
-        output += "| **Nutrient**       | **Amount** |\n"
-        output += "|--------------------|------------|\n"
-        for macro in ['protein', 'carbohydrates', 'fats']:
-            if value := nutrients.get(macro):
-                output += f"| **{macro.capitalize()}** | {value} |\n"
+    # Display macronutrients
+    for macro in ['protein', 'carbohydrates', 'fats']:
+        if value := nutrients.get(macro):
+            output += f"| **{macro.capitalize()}** | {value} |\n"
 
     # Display vitamins table if available
     vitamins = nutrients.get('vitamins', [])

@@ -97,7 +97,7 @@ def _extract_json_text(raw_text: str) -> str:
     return text
 
 
-def _call_groq_structured(system_prompt: str, user_prompt: str, schema_model, temperature: float = 0.1):
+def _call_groq_structured(system_prompt: str, user_prompt: str, schema_model):
     """Call Groq chat completions with JSON output and validate against a Pydantic model."""
     client = _get_groq_client()
     model_id = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
@@ -115,45 +115,12 @@ def _call_groq_structured(system_prompt: str, user_prompt: str, schema_model, te
             {"role": "user", "content": full_user_prompt},
         ],
         response_format={"type": "json_object"},
-        temperature=temperature,
+        temperature=0.3,
     )
 
     raw_content = response.choices[0].message.content or "{}"
     parsed_text = _extract_json_text(raw_content)
     return schema_model.model_validate_json(parsed_text)
-
-
-def _parse_grams(val: str | None) -> float | None:
-    """Extract numeric gram value from a macro string like '29g' or '37.2 g'."""
-    if not val:
-        return None
-    m = re.search(r"(\d+(?:\.\d+)?)", str(val))
-    return float(m.group(1)) if m else None
-
-
-def _sanitize_analysis_output(output: NutrientAnalysisOutput) -> NutrientAnalysisOutput:
-    """Remove N/A/unknown micronutrient entries and reconcile macro-to-calorie math."""
-    unknown_tokens = {"n/a", "na", "unknown", "none", "-", ""}
-    output.nutrients.vitamins = [
-        v for v in output.nutrients.vitamins
-        if v.name.strip().lower() not in unknown_tokens and v.percentage_dv.strip().lower() not in unknown_tokens
-    ]
-    output.nutrients.minerals = [
-        m for m in output.nutrients.minerals
-        if m.name.strip().lower() not in unknown_tokens and m.amount.strip().lower() not in unknown_tokens
-    ]
-
-    p = _parse_grams(output.nutrients.protein)
-    c = _parse_grams(output.nutrients.carbohydrates)
-    f = _parse_grams(output.nutrients.fats)
-    if p is not None and c is not None and f is not None:
-        macro_kcal = round(4 * p + 4 * c + 9 * f)
-        if output.estimated_calories and macro_kcal > 0:
-            diff_ratio = abs(output.estimated_calories - macro_kcal) / macro_kcal
-            if diff_ratio > 0.20:
-                note = f" (Note: macronutrient sum is ~{macro_kcal} kcal.)"
-                output.health_evaluation = (output.health_evaluation or "").rstrip() + note
-    return output
 
 
 # Get the absolute path to the config directory
@@ -281,23 +248,7 @@ class NourishBotRecipeCrew(BaseNourishBotCrew):
         cleaned = getattr(FilterIngredientsTool.filter_ingredients, "func", FilterIngredientsTool.filter_ingredients)(raw_ingredients)
 
         # Step 2: Dietary filtering (Groq when USE_LLM=True and restriction provided)
-        if not cleaned:
-            return {
-                "recipes": [],
-                "detected_ingredients": [],
-                "filtered_ingredients": [],
-                "notice": "No recognizable food ingredients were detected in the uploaded image.",
-            }
-
         filtered = getattr(DietaryFilterTool.filter_based_on_restrictions, "func", DietaryFilterTool.filter_based_on_restrictions)(cleaned, restriction or None)
-
-        if not filtered:
-            return {
-                "recipes": [],
-                "detected_ingredients": cleaned,
-                "filtered_ingredients": [],
-                "notice": f"No detected ingredients matched the dietary restriction '{restriction}'.",
-            }
 
         if not USE_LLM:
             with Image.open(image_path) as img:
@@ -331,10 +282,7 @@ class NourishBotRecipeCrew(BaseNourishBotCrew):
                     ),
                 ]
             )
-            result = output.model_dump()
-            result["detected_ingredients"] = cleaned
-            result["filtered_ingredients"] = filtered
-            return result
+            return output.model_dump()
 
         # Step 3: Recipe generation via Groq using YAML agent & task prompts
         agent_cfg = self.agents_config['recipe_suggestion_agent']
@@ -350,17 +298,11 @@ class NourishBotRecipeCrew(BaseNourishBotCrew):
             f"Task: {task_cfg['description']}\n"
             f"Available filtered ingredients detected from the user's photo: {', '.join(filtered)}\n"
             f"Dietary restrictions: {diet_display}\n"
-            f"STRICT GROUNDING RULES:\n"
-            f"1. Build 2 practical recipes using ONLY the detected ingredients listed above "
-            f"(plus optional basic seasonings/water/cooking oil only if needed — mark any optional pantry staple clearly as '(pantry, optional)').\n"
-            f"2. Do NOT invent major missing ingredients (such as bananas, milk, bread, meat, or nuts) that were NOT detected.\n"
-            f"3. Every recipe must strictly comply with the dietary restrictions ({diet_display}) and include an integer calorie_estimate per serving."
+            f"Suggest 2 to 3 practical, delicious, healthy recipes that prioritize the available filtered ingredients "
+            f"and strictly comply with the dietary restrictions. Provide clear step-by-step instructions and an integer calorie_estimate per serving."
         )
-        output = _call_groq_structured(system_prompt, user_prompt, RecipeSuggestionOutput, temperature=0.2)
-        result = output.model_dump()
-        result["detected_ingredients"] = cleaned
-        result["filtered_ingredients"] = filtered
-        return result
+        output = _call_groq_structured(system_prompt, user_prompt, RecipeSuggestionOutput)
+        return output.model_dump()
 
     @crew
     def crew(self) -> Crew:
@@ -394,18 +336,6 @@ class NourishBotAnalysisCrew(BaseNourishBotCrew):
 
         # Step 1: Vision nutrient analysis (Gemini Vision when USE_LLM=True)
         vision_report = getattr(NutrientAnalysisTool.analyze_image, "func", NutrientAnalysisTool.analyze_image)(image_path)
-
-        if "no_food_detected" in vision_report.lower():
-            return NutrientAnalysisOutput(
-                dish="No recognizable food detected",
-                portion_size="N/A",
-                estimated_calories=None,
-                nutrients=NutrientBreakdown(),
-                health_evaluation=(
-                    "No recognizable food or beverage was found in the uploaded image. "
-                    "Please upload a clearer photo of a dish or meal."
-                ),
-            ).model_dump()
 
         if not USE_LLM:
             with Image.open(image_path) as img:
@@ -446,15 +376,13 @@ class NourishBotAnalysisCrew(BaseNourishBotCrew):
         )
         user_prompt = (
             f"Task: {task_cfg['description']}\n"
-            f"Convert ONLY the facts present in the following visual nutritional assessment into structured JSON "
-            f"(do NOT invent missing vitamins/minerals or output 'N/A' entries — omit unknown micronutrients):\n\n"
+            f"Convert the following visual nutritional assessment into structured JSON:\n\n"
             f"{vision_report}\n\n"
             f"Include dish name, portion_size, integer estimated_calories, nutrients "
             f"(protein, carbohydrates, fats, vitamins with name and percentage_dv, minerals with name and amount), "
-            f"and a concise health_evaluation paragraph noting that estimates are approximate."
+            f"and a concise health_evaluation paragraph (including a brief note that estimates are approximate)."
         )
-        output = _call_groq_structured(system_prompt, user_prompt, NutrientAnalysisOutput, temperature=0.0)
-        output = _sanitize_analysis_output(output)
+        output = _call_groq_structured(system_prompt, user_prompt, NutrientAnalysisOutput)
         return output.model_dump()
 
     @crew
