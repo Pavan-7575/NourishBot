@@ -94,7 +94,7 @@ NourishBot/
 ### Prerequisites
 - **Python 3.11** (recommended)
 - **Git**
-- Free-tier API keys from [Google AI Studio](https://aistudio.google.com/) (`GEMINI_API_KEY`) and [Groq Console](https://console.groq.com/) (`GROQ_API_KEY`)
+- API keys from [Google AI Studio](https://aistudio.google.com/) (`GEMINI_API_KEY`) and [Groq Console](https://console.groq.com/) (`GROQ_API_KEY`)
 
 ### Step 1: Clone the Repository
 ```bash
